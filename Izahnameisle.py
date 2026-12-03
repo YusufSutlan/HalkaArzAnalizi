@@ -90,6 +90,55 @@ GORUNTU_DPI = int(os.environ.get("GORUNTU_DPI", "150"))
 # JPEG kalitesi: 80 taranmış belgede rakamları net tutar, boyutu
 # PNG'ye göre ~5-10 kat küçültür.
 JPEG_KALITE = int(os.environ.get("JPEG_KALITE", "80"))
+# Aynı izahname URL'si güvenilir sonuç vermeden en fazla kaç kez okunsun.
+# URL değişince sayaç sıfırlanır; --zorla sınırı yok sayar.
+MAX_DENEME_URL = int(os.environ.get("MAX_DENEME_URL", "2"))
+# LLM kredisi bittiğinde dönen çıkış kodu (iş kırmızıya döner)
+CIKIS_KREDI_BITTI = 3
+
+
+class KrediBitti(Exception):
+    """LLM sağlayıcısında kredi kalmadı; sonraki her istek de düşer."""
+
+
+@dataclass
+class LLMDurumu:
+    """Bu çalıştırmadaki LLM kullanımı ve hataları."""
+    cagri: int = 0
+    girdi: int = 0
+    cikti: int = 0
+    dusunme: int = 0
+    gecici_hata: int = 0
+    kredi_bitti: bool = False
+
+
+DURUM = LLMDurumu()
+
+
+def _llm_hatasi_isle(saglayici: str, kod: Optional[int], detay: str) -> None:
+    """Kredi bitmişse KrediBitti fırlatır; değilse hatayı kaydeder."""
+    logger.error(f"{saglayici} isteği başarısız ({kod}): {detay}")
+    d = detay.lower()
+    if kod == 402 or "credits are depleted" in d or "credit balance is too low" in d:
+        DURUM.kredi_bitti = True
+        raise KrediBitti(detay)
+    # 400/413 isteğin kendisiyle ilgilidir, tekrarlansa da düşer. Kalan
+    # her şey (ağ, zaman aşımı, 429, 5xx, anahtar/model) belgeden bağımsızdır.
+    if kod not in (400, 413):
+        DURUM.gecici_hata += 1
+
+
+def _kullanim_kaydet(model: str, goruntu: int, kullanim: dict) -> None:
+    """Gemini usageMetadata sayılarını günlüğe yazar ve toplar."""
+    girdi = kullanim.get("promptTokenCount") or 0
+    cikti = kullanim.get("candidatesTokenCount") or 0
+    dusunme = kullanim.get("thoughtsTokenCount") or 0
+    DURUM.cagri += 1
+    DURUM.girdi += girdi
+    DURUM.cikti += cikti
+    DURUM.dusunme += dusunme
+    logger.info(f"  Token ({model}, {goruntu} görüntü): girdi {girdi}, "
+                f"çıktı {cikti}, düşünme {dusunme}")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -563,6 +612,7 @@ def _gemini_cagir(goruntuler: list[bytes], model: Optional[str] = None,
                 logger.info(f"Yedek model deneniyor: {yedek}")
                 return _gemini_cagir(goruntuler, model=yedek,
                                      istem=istem, jpeg=jpeg)
+            DURUM.gecici_hata += 1
             logger.error(
                 "Erişilebilir bir model bulunamadı. "
                 "'python araclar/izahname_isle.py --modelleri-listele' "
@@ -570,8 +620,11 @@ def _gemini_cagir(goruntuler: list[bytes], model: Optional[str] = None,
             )
             return None
 
-        logger.error(f"Gemini isteği başarısız ({kod}): {detay}")
+        _llm_hatasi_isle("Gemini", kod, detay)
         return None
+
+    _kullanim_kaydet(veri.get("modelVersion") or kullanilan, len(goruntuler),
+                     veri.get("usageMetadata") or {})
 
     try:
         adaylar = veri.get("candidates") or []
@@ -637,7 +690,8 @@ def _anthropic_cagir(goruntuler: list[bytes]) -> Optional[dict]:
         metin = "".join(p.get("text", "") for p in veri.get("content", []))
         return _json_ayikla(metin)
     except Exception as e:
-        logger.error(f"Anthropic isteği başarısız: {e}")
+        detay = _http_hata_detayi(e) if hasattr(e, "read") else str(e)
+        _llm_hatasi_isle("Anthropic", getattr(e, "code", None), detay)
         return None
 
 
@@ -753,9 +807,11 @@ class FinansalSonuc:
     guvenilir: bool = False
     not_: str = ""
     islenen_sayfalar: list = field(default_factory=list)
+    # Bu URL'nin sonuçsuz okunma sayısı (güvenilir kayıtta 0)
+    deneme_sayisi: int = 0
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "slug": self.slug, "sirket_adi": self.sirket_adi,
             "izahname_url": self.izahname_url, "kaynak": self.kaynak,
             "model": self.model, "islenme_zamani": self.islenme_zamani,
@@ -764,6 +820,9 @@ class FinansalSonuc:
             "dogrulama": self.dogrulama, "guvenilir": self.guvenilir,
             "not": self.not_, "islenen_sayfalar": self.islenen_sayfalar,
         }
+        if self.deneme_sayisi:
+            d["deneme_sayisi"] = self.deneme_sayisi
+        return d
 
 
 def llm_ciktisini_isle(ham: dict, slug: str) -> FinansalSonuc:
@@ -1365,6 +1424,14 @@ def nakit_tamamla(pdf_yolu: str, sonuc: FinansalSonuc) -> FinansalSonuc:
     return sonuc
 
 
+def _nakit_dene(pdf_yolu: str, sonuc: FinansalSonuc) -> FinansalSonuc:
+    """Kredi nakit adımında biterse, ödenmiş güvenilir sonuç kaybolmasın."""
+    try:
+        return nakit_tamamla(pdf_yolu, sonuc)
+    except KrediBitti:
+        return sonuc             # main, DURUM.kredi_bitti ile durur
+
+
 def pdf_isle(pdf_yolu: str, slug: str, sirket_adi: str = "",
              izahname_url: str = "", max_deneme: int = 3) -> FinansalSonuc:
     """
@@ -1405,7 +1472,7 @@ def pdf_isle(pdf_yolu: str, slug: str, sirket_adi: str = "",
 
         if sonuc.guvenilir:
             logger.info(f"  ✓ Güvenilir sonuç ({len(sonuc.guncel)} kalem)")
-            return nakit_tamamla(pdf_yolu, sonuc)
+            return _nakit_dene(pdf_yolu, sonuc)
 
         logger.info(f"  Yetersiz ({len(sonuc.guncel)} kalem): {sonuc.not_}")
 
@@ -1421,7 +1488,7 @@ def pdf_isle(pdf_yolu: str, slug: str, sirket_adi: str = "",
                 f"  ✓ Denemeler birleştirilince güvenilir oldu "
                 f"({len(en_iyi.guncel)} kalem)"
             )
-            return nakit_tamamla(pdf_yolu, en_iyi)
+            return _nakit_dene(pdf_yolu, en_iyi)
 
     if en_iyi is not None:
         return en_iyi
@@ -1442,7 +1509,15 @@ def sonuc_yukle(d: dict) -> FinansalSonuc:
         dogrulama=dict(d.get("dogrulama") or {}),
         guvenilir=bool(d.get("guvenilir")), not_=d.get("not", ""),
         islenen_sayfalar=list(d.get("islenen_sayfalar") or []),
+        deneme_sayisi=int(d.get("deneme_sayisi") or 0),
     )
+
+
+def onceki_deneme(mevcut: Optional[dict], url: str) -> int:
+    """Bu URL için sayılmış sonuçsuz denemeler; URL değiştiyse 0."""
+    if not mevcut or mevcut.get("izahname_url") != url:
+        return 0
+    return int(mevcut.get("deneme_sayisi") or 0)
 
 
 def kaydet(sonuc: FinansalSonuc) -> Path:
@@ -1497,12 +1572,15 @@ def main() -> int:
     # ── Yerel PDF modu (test) ──
     if args.pdf:
         slug = args.slug or slug_uret(Path(args.pdf).stem)
-        sonuc = pdf_isle(args.pdf, slug)
+        try:
+            sonuc = pdf_isle(args.pdf, slug)
+        except KrediBitti:
+            return _bitir()
         yol = kaydet(sonuc)
         logger.info(f"{'✓ GÜVENİLİR' if sonuc.guvenilir else '✗ GÜVENİLMEZ'} -> {yol}")
         if not sonuc.guvenilir:
             logger.warning(sonuc.not_)
-        return 0
+        return _bitir()
 
     # ── Normal mod: halkarz.com'u tara ──
     sirketler = halkarz_listesi_al()
@@ -1511,6 +1589,8 @@ def main() -> int:
     islenen = 0
     hatalar = 0
     for s in sirketler:
+        if DURUM.kredi_bitti:
+            break
         if islenen >= args.limit:
             logger.info(f"Limit ({args.limit}) doldu, duruluyor.")
             break
@@ -1536,14 +1616,22 @@ def main() -> int:
                 hatalar += 1
                 continue
             try:
+                gecici_once = DURUM.gecici_hata
                 sonuc = sonuc_yukle(mevcut)
                 sonuc = nakit_tamamla(str(gecici), sonuc)
+                if ("IsletmeNakitAkisi" not in sonuc.guncel
+                        and DURUM.gecici_hata > gecici_once):
+                    hatalar += 1
+                    logger.warning("  Geçici LLM hatası; deneme sayılmadı.")
+                    continue
                 d = sonuc.to_dict()
                 # Bulunamasa da işaretle: her gün aynı PDF'e tekrar para harcanmasın
                 d["nakit_denendi"] = True
                 hedef.write_text(json.dumps(d, ensure_ascii=False, indent=2),
                                  encoding="utf-8")
                 islenen += 1
+            except KrediBitti:
+                hatalar += 1
             except Exception as e:
                 hatalar += 1
                 logger.error(f"  {s['ad']} tamamlanamadı: {type(e).__name__}: {e}")
@@ -1551,9 +1639,10 @@ def main() -> int:
                 gecici.unlink(missing_ok=True)
             continue
 
-        if hedef.exists() and not args.zorla:
+        mevcut = None
+        if hedef.exists():
             mevcut = json.loads(hedef.read_text(encoding="utf-8"))
-            if mevcut.get("guvenilir"):
+            if mevcut.get("guvenilir") and not args.zorla:
                 logger.info(f"Atlandı (zaten var): {s['ad']}")
                 continue
 
@@ -1561,6 +1650,11 @@ def main() -> int:
         url = izahname_linki_al(s["url"])
         if not url:
             logger.info("İzahname linki bulunamadı, atlanıyor.")
+            continue
+
+        deneme = onceki_deneme(mevcut, url)
+        if deneme >= MAX_DENEME_URL and not args.zorla:
+            logger.info(f"Atlandı ({deneme} sonuçsuz deneme, URL aynı): {s['ad']}")
             continue
 
         gecici = Path(f"/tmp/{slug}.pdf")
@@ -1571,13 +1665,24 @@ def main() -> int:
             # DÜZELTME: Bozuk bir PDF (veya beklenmedik bir hata) tüm
             # çalışmayı çökertiyordu. Artık her şirket kendi içinde
             # yalıtılmış; biri patlarsa diğerleri işlenmeye devam eder.
+            gecici_once = DURUM.gecici_hata
             sonuc = pdf_isle(str(gecici), slug, s["ad"], url)
+            if not sonuc.guvenilir:
+                if DURUM.gecici_hata > gecici_once:
+                    # Belgeyle ilgisi yok: deneme sayma, eski kaydı ezme
+                    hatalar += 1
+                    logger.warning(f"  Geçici LLM hatası; deneme sayılmadı: {s['ad']}")
+                    continue
+                sonuc.deneme_sayisi = deneme + 1
             yol = kaydet(sonuc)
             durum = "✓ GÜVENİLİR" if sonuc.guvenilir else "✗ GÜVENİLMEZ"
             logger.info(f"{durum} ({len(sonuc.guncel)} kalem) -> {yol.name}")
             if not sonuc.guvenilir:
                 logger.warning(f"  Sebep: {sonuc.not_}")
             islenen += 1
+        except KrediBitti:
+            # Deneme sayma, eski kaydı ezme
+            hatalar += 1
         except Exception as e:
             hatalar += 1
             logger.error(f"  {s['ad']} işlenemedi, atlanıyor: {type(e).__name__}: {e}")
@@ -1588,6 +1693,19 @@ def main() -> int:
     # Bazı şirketler atlanmış olsa bile çalışma BAŞARILI sayılır;
     # aksi halde tek bozuk PDF yüzünden commit adımı hiç çalışmaz ve
     # başarıyla üretilmiş JSON'lar kaybolur.
+    # İstisna: kredi bittiyse _bitir sıfırdan farklı kod döndürür (commit
+    # adımı "if: always()" olduğu için üretilmiş JSON'lar yine kaydedilir).
+    return _bitir()
+
+
+def _bitir() -> int:
+    """Token toplamını yazar ve çıkış kodunu belirler."""
+    logger.info(f"Token toplamı: {DURUM.cagri} çağrı, girdi {DURUM.girdi}, "
+                f"çıktı {DURUM.cikti}, düşünme {DURUM.dusunme}")
+    if DURUM.kredi_bitti:
+        logger.error("LLM kredisi bitti, çalışma durduruldu. "
+                     "AI Studio'dan kredi yükleyin.")
+        return CIKIS_KREDI_BITTI
     return 0
 
 

@@ -79,8 +79,10 @@ jobs:
       # Eski kayıtların çoğunda işletme nakit akışı eksik (nakit akış
       # tablosu ilk okumada pencereye girmiyordu). Her çalıştırmada birkaç
       # kayıt hedefli bir okumayla tamamlanır; maliyet günlere yayılır.
+      # Önceki adım kredi bittiği için düştüyse (çıkış kodu 3) bu da
+      # çalışmaz; aynı hatayı yeniden almanın anlamı yok.
       - name: Nakit akışı eksik kayıtları tamamla
-        if: always()
+        if: success()
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_SAGLAYICI: ${{ vars.LLM_SAGLAYICI || 'gemini' }}
