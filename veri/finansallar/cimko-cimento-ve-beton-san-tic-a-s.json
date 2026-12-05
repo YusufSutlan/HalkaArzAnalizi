@@ -4,7 +4,7 @@
   "izahname_url": "https://cimko.com.tr/wp-content/uploads/2024/05/izahname.pdf",
   "kaynak": "izahname-pdf+llm",
   "model": "gemini/gemini-flash-latest",
-  "islenme_zamani": "2026-12-04T16:00:36Z",
+  "islenme_zamani": "2026-12-05T16:30:17Z",
   "olcek": 1000.0,
   "donemler": [
     "2021-12",
@@ -50,5 +50,5 @@
     130,
     131
   ],
-  "deneme_sayisi": 1
+  "deneme_sayisi": 2
 }

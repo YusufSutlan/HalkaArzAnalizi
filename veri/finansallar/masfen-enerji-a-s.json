@@ -4,7 +4,7 @@
   "izahname_url": "https://masfen.com.tr/wp-content/uploads/MASFEN-IZAHNAME.pdf",
   "kaynak": "izahname-pdf+llm",
   "model": "gemini/gemini-flash-latest",
-  "islenme_zamani": "2026-12-04T15:40:20Z",
+  "islenme_zamani": "2026-12-05T16:06:11Z",
   "olcek": 1.0,
   "donemler": [],
   "guncel": {},
@@ -38,5 +38,5 @@
     228,
     229
   ],
-  "deneme_sayisi": 1
+  "deneme_sayisi": 2
 }
